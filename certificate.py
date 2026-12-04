@@ -5,6 +5,9 @@ PDF certificate drawing using ReportLab only (no template images or external fon
 Built-in fonts used: Times-Bold, Times-Roman, Helvetica, Helvetica-Oblique.
 """
 
+import os
+from typing import IO
+
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import A4, landscape
 
@@ -50,14 +53,15 @@ def _auto_shrink(text: str, font_name: str, start_size: int,
 # Public API
 # ---------------------------------------------------------------------------
 
-def make_certificate(path: str, name: str, course: str, date: str,
-                     issuer: str, cert_id: str) -> None:
+def make_certificate(path: str | os.PathLike[str] | IO[bytes], name: str,
+                     course: str, date: str, issuer: str,
+                     cert_id: str) -> None:
     """
     Draw a single A4 landscape PDF certificate and save it to *path*.
 
     Parameters
     ----------
-    path     : Absolute or relative file path for the output PDF.
+    path     : Output file path (str or PathLike) or writable binary stream.
     name     : Recipient full name.
     course   : Course / programme title.
     date     : Completion date string (e.g. '15-06-2026').
@@ -68,7 +72,8 @@ def make_certificate(path: str, name: str, course: str, date: str,
     PAGE_W, PAGE_H = landscape(A4)   # 842 x 595 pt
     CENTRE_X = PAGE_W / 2
 
-    c = canvas.Canvas(path, pagesize=landscape(A4))
+    target = os.fspath(path) if isinstance(path, os.PathLike) else path
+    c = canvas.Canvas(target, pagesize=landscape(A4))
 
     # ------------------------------------------------------------------
     # 1.  Light cream background
