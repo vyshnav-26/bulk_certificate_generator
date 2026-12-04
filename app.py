@@ -5,6 +5,7 @@ Flask application for Bulk Certificate Generator.
 Accepts a CSV or XLSX upload and returns a ZIP of individual PDF certificates.
 """
 
+import csv
 import io
 import logging
 import os
@@ -13,11 +14,12 @@ import tempfile
 import traceback
 import zipfile
 
-import pandas as pd
 from flask import (Flask, flash, redirect, render_template,
                    request, send_file, url_for)
 
 from certificate import make_certificate
+from spreadsheet import (EmptySpreadsheetError, MissingColumnsError,
+                         SpreadsheetError, TooManyRowsError, parse_spreadsheet)
 
 # ---------------------------------------------------------------------------
 # App setup
@@ -33,13 +35,16 @@ MAX_ROWS   = 500
 ALLOWED    = {"csv", "xlsx"}
 ID_PREFIX  = "CERT-2026-"
 DEFAULT_ISSUER = "Department of AI & Data Science"
+ZIP_SPOOL_BYTES = 10 * 1024 * 1024                    # keep <= 10 MB ZIPs in RAM
+
+MANIFEST_FIELDS = ("cert_id", "name", "course", "date", "filename")
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Helpers & business logic
 # ---------------------------------------------------------------------------
 
 def _allowed(filename: str) -> bool:
@@ -55,6 +60,73 @@ def _sanitize_filename(text: str) -> str:
     safe = re.sub(r"[^\w\s\-]", "", text, flags=re.UNICODE)
     safe = re.sub(r"\s+", "_", safe.strip())
     return safe or "unknown"
+
+
+def build_manifest_csv(manifest_rows: list[dict[str, str]]) -> str:
+    """Serialise manifest entries into a CSV string for ``index.csv``."""
+    csv_buf = io.StringIO(newline="")
+    writer = csv.DictWriter(
+        csv_buf, fieldnames=MANIFEST_FIELDS, lineterminator="\n"
+    )
+    writer.writeheader()
+    writer.writerows(manifest_rows)
+    return csv_buf.getvalue()
+
+
+def build_certificates_zip(
+    rows: list[dict[str, str]],
+) -> tempfile.SpooledTemporaryFile:
+    """
+    Render one PDF per row and bundle them with ``index.csv`` into a ZIP.
+
+    PDFs are rendered into per-row ``io.BytesIO`` buffers and streamed directly
+    into a ``SpooledTemporaryFile`` ZIP archive (RAM up to ``ZIP_SPOOL_BYTES``,
+    spilling to disk only for larger batches).
+    """
+    zip_buf = tempfile.SpooledTemporaryFile(max_size=ZIP_SPOOL_BYTES)
+    manifest_rows: list[dict[str, str]] = []
+
+    try:
+        with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for idx, row in enumerate(rows, start=1):
+                cert_id   = f"{ID_PREFIX}{idx:04d}"
+                name      = row["name"]
+                course    = row["course"]
+                date      = row["date"]
+                issuer    = row.get("issuer", "").strip() or DEFAULT_ISSUER
+
+                safe_name = _sanitize_filename(name)
+                pdf_name  = f"{safe_name}_{cert_id}.pdf"
+
+                pdf_buf = io.BytesIO()
+                make_certificate(
+                    path=pdf_buf,
+                    name=name,
+                    course=course,
+                    date=date,
+                    issuer=issuer,
+                    cert_id=cert_id,
+                )
+                zf.writestr(pdf_name, pdf_buf.getvalue())
+
+                manifest_rows.append(
+                    {
+                        "cert_id":  cert_id,
+                        "name":     name,
+                        "course":   course,
+                        "date":     date,
+                        "filename": pdf_name,
+                    }
+                )
+
+            zf.writestr("index.csv", build_manifest_csv(manifest_rows))
+
+        zip_buf.seek(0)
+    except Exception:
+        zip_buf.close()
+        raise
+    logger.info("Generated %d certificate(s) successfully.", len(manifest_rows))
+    return zip_buf
 
 
 # ---------------------------------------------------------------------------
@@ -81,30 +153,14 @@ def sample():
 
 @app.route("/generate", methods=["POST"])
 def generate():
-    """
-    Handle CSV/XLSX upload, generate one PDF per row, and return a ZIP.
-
-    Steps:
-      1. Validate file presence and extension.
-      2. Parse with pandas; normalise column names.
-      3. Validate required columns (name, course, date).
-      4. Strip whitespace; drop blank-name rows; enforce MAX_ROWS.
-      5. Create a temp directory.
-      6. Generate one PDF per row with a unique CERT-ID.
-      7. Write index.csv (manifest) into the temp dir.
-      8. Zip everything into an in-memory buffer and return it.
-    """
-
-    # ------------------------------------------------------------------
-    # Step 1 – Validate the uploaded file
-    # ------------------------------------------------------------------
+    """Handle CSV/XLSX upload, generate one PDF per row, and return a ZIP."""
     if "file" not in request.files:
         flash("No file part in the request.", "danger")
         return redirect(url_for("index"))
 
     file = request.files["file"]
 
-    if file.filename == "":
+    if not file.filename:
         flash("No file selected. Please choose a CSV or XLSX file.", "danger")
         return redirect(url_for("index"))
 
@@ -116,127 +172,28 @@ def generate():
         )
         return redirect(url_for("index"))
 
-    # ------------------------------------------------------------------
-    # Step 2 – Read the file with pandas
-    # ------------------------------------------------------------------
+    ext = file.filename.rsplit(".", 1)[1].lower()
     try:
-        ext = file.filename.rsplit(".", 1)[1].lower()
-        if ext == "csv":
-            df = pd.read_csv(file, dtype=str)
-        else:
-            df = pd.read_excel(file, dtype=str, engine="openpyxl")
-    except Exception:
-        flash("Could not read the file. Make sure it is a valid CSV or XLSX.", "danger")
+        rows = parse_spreadsheet(file.stream, ext=ext, max_rows=MAX_ROWS)
+    except (MissingColumnsError, EmptySpreadsheetError, TooManyRowsError) as exc:
+        flash(str(exc), "danger")
+        return redirect(url_for("index"))
+    except SpreadsheetError:
+        flash(
+            "Could not read the file. Make sure it is a valid CSV or XLSX.",
+            "danger",
+        )
         logger.error(traceback.format_exc())
         return redirect(url_for("index"))
 
-    # Normalise column names: lowercase + strip whitespace
-    df.columns = [str(col).strip().lower() for col in df.columns]
-
-    # Fill NaN with empty string so comparisons work cleanly
-    df = df.fillna("")
-
-    # ------------------------------------------------------------------
-    # Step 3 – Validate required columns
-    # ------------------------------------------------------------------
-    required = {"name", "course", "date"}
-    missing = sorted(required - set(df.columns))
-    if missing:
-        flash(f"Missing columns: {', '.join(missing)}", "danger")
-        return redirect(url_for("index"))
-
-    # ------------------------------------------------------------------
-    # Step 4 – Strip whitespace in all cells; drop rows with empty name
-    # ------------------------------------------------------------------
-    for col in df.columns:
-        df[col] = df[col].astype(str).str.strip()
-
-    df = df[df["name"] != ""]       # drop rows where name is blank
-
-    if df.empty:
-        flash("No valid rows found after removing entries with an empty name.", "danger")
-        return redirect(url_for("index"))
-
-    if len(df) > MAX_ROWS:
-        flash(
-            f"File contains {len(df)} rows, which exceeds the limit of {MAX_ROWS}. "
-            "Please split your file and try again.",
-            "danger",
-        )
-        return redirect(url_for("index"))
-
-    # ------------------------------------------------------------------
-    # Step 5 – Create temp directory
-    # ------------------------------------------------------------------
     try:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-
-            manifest_rows = []   # collect rows for index.csv
-
-            # --------------------------------------------------------------
-            # Step 6 – Generate one PDF per row
-            # --------------------------------------------------------------
-            for idx, (_, row) in enumerate(df.iterrows(), start=1):
-                cert_id   = f"{ID_PREFIX}{idx:04d}"
-                name      = row["name"]
-                course    = row["course"]
-                date      = row["date"]
-                issuer    = row.get("issuer", "").strip() or DEFAULT_ISSUER
-
-                # Build safe filename:  SanitizedName_CERT-2026-0001.pdf
-                safe_name = _sanitize_filename(name)
-                pdf_name  = f"{safe_name}_{cert_id}.pdf"
-                pdf_path  = os.path.join(tmp_dir, pdf_name)
-
-                make_certificate(
-                    path=pdf_path,
-                    name=name,
-                    course=course,
-                    date=date,
-                    issuer=issuer,
-                    cert_id=cert_id,
-                )
-
-                manifest_rows.append(
-                    {
-                        "cert_id":  cert_id,
-                        "name":     name,
-                        "course":   course,
-                        "date":     date,
-                        "filename": pdf_name,
-                    }
-                )
-
-            # --------------------------------------------------------------
-            # Step 7 – Write index.csv manifest
-            # --------------------------------------------------------------
-            index_path = os.path.join(tmp_dir, "index.csv")
-            pd.DataFrame(manifest_rows).to_csv(index_path, index=False)
-
-            # --------------------------------------------------------------
-            # Step 8 – Zip everything into an in-memory buffer
-            # --------------------------------------------------------------
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-                for fname in os.listdir(tmp_dir):
-                    zf.write(
-                        os.path.join(tmp_dir, fname),
-                        arcname=fname,
-                    )
-
-            buf.seek(0)
-
-            logger.info(
-                "Generated %d certificate(s) successfully.", len(manifest_rows)
-            )
-
-            return send_file(
-                buf,
-                mimetype="application/zip",
-                as_attachment=True,
-                download_name="certificates.zip",
-            )
-
+        zip_buf = build_certificates_zip(rows)
+        return send_file(
+            zip_buf,
+            mimetype="application/zip",
+            as_attachment=True,
+            download_name="certificates.zip",
+        )
     except Exception:
         logger.error("Certificate generation failed:\n%s", traceback.format_exc())
         flash(
